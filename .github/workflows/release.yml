@@ -14,7 +14,6 @@ permissions:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,16 +28,16 @@ jobs:
           # קריאת שם התוסף ומספר הגרסה מתוך המניפסט (ללא שינוי הקובץ)
           EXT_NAME=$(jq -r '.name' manifest.json)
           BASE_VERSION=$(jq -r '.version' manifest.json)
-          
+
           # חילוץ שם הפרויקט/המאגר ב-GitHub
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
-          
+
           echo "שם התוסף שנמצא: $EXT_NAME"
           echo "גרסת הבסיס במניפסט: $BASE_VERSION"
           echo "שם הפרויקט ב-GitHub: $REPO_NAME"
-          
+
           VERSION=$BASE_VERSION
-          
+
           # בדיקה האם הגרסה כבר קיימת בעמוד ההורדות ב-GitHub
           if gh release view "v$BASE_VERSION" >/dev/null 2>&1; then
             echo "הגרסה v$BASE_VERSION כבר קיימת בהורדות."
@@ -47,17 +46,17 @@ jobs:
           else
             echo "הגרסה לא קיימת בהורדות. ממשיך עם גרסת הבסיס."
           fi
-          
+
           # שם קובץ ה-ZIP קבוע לפי שם הפרויקט ב-GitHub
           ZIP_NAME="${REPO_NAME}.zip"
-          
+
           # שם השחרור המוצג בהורדות
           RELEASE_NAME="${EXT_NAME} v${VERSION}"
-          
+
           echo "TAG_NAME=v$VERSION" >> $GITHUB_OUTPUT
           echo "RELEASE_NAME=$RELEASE_NAME" >> $GITHUB_OUTPUT
           echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_OUTPUT
-          
+
           # שליפת הודעת התיעוד מהקומיט האחרון
           COMMIT_MSG=$(git log -1 --pretty=format:"%B")
           EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
@@ -68,10 +67,10 @@ jobs:
       - name: Create Extension ZIP
         run: |
           ZIP_NAME="${{ steps.version_logic.outputs.ZIP_NAME }}"
-          
-          # אריזת הקבצים לשם הקבוע, החרגת קבצי מערכת, תיעוד וקובץ הזיפ
-          zip -r "$ZIP_NAME" . -x "README.md" -x "readme.md" -x ".github/*" -x ".git/*" -x "*.zip"
-          
+
+          # אריזת קבצי התוסף בלבד והחרגת קובץ הגוגל סקריפט, תיעוד וקבצי מערכת
+          zip -r "$ZIP_NAME" . -x "README.md" -x "readme.md" -x ".github/*" -x ".git/*" -x "*.zip" -x "PackBox-GoogleScript.txt" -x "*.txt"
+
           echo "נארז בהצלחה: $ZIP_NAME"
 
       - name: Publish GitHub Release
@@ -81,18 +80,21 @@ jobs:
           name: ${{ steps.version_logic.outputs.RELEASE_NAME }}
           body: |
             <div dir="rtl">
-
             > ${{ steps.version_logic.outputs.COMMIT_MSG }}
 
             ### הוראות התקנה:
-            **התקנה חדשה:** 
-            חילוץ התיקיה, הצבה שלה במקום שלא ימחק במחשב - וגרירה לעמוד התוספים בגוגל [chrome://extensions/](chrome://extensions/) (כאשר 'מצב פיתוח' מאושר).
+            **התקנה חדשה (תוסף כרום):**
+            הורדת `PackBox.zip`, חילוץ התיקיה, הצבה שלה במקום שלא יימחק במחשב - וגרירה לעמוד התוספים בגוגל [chrome://extensions/](chrome://extensions/) (כאשר 'מצב פיתוח' מופעל).
 
-            **עדכון תוסף מותקן:** 
-            חילוץ הקבצים, והדבקתם בתיקית התוסף, תוך דריסה של הקיימים. ולאחמ"כ לחיצה על רענון בסמל התוסף בעמוד התוספים, או סגירה ופתיחה מחדש של הדפדפן.
+            **עדכון תוסף מותקן:**
+            חילוץ הקבצים מ-`PackBox.zip`, והדבקתם בתיקיית התוסף תוך דריסה של הקיימים. ולאחמ"כ לחיצה על רענון בסמל התוסף בעמוד התוספים, או סגירה ופתיחה מחדש של הדפדפן.
 
+            **הגדרת Google Apps Script (נדרש עבור 019 מובייל):**
+            הורידו בנפרד את הקובץ `PackBox-GoogleScript.txt` המצורף לשחרור זה, פרסו אותו כיישום אינטרנט (Web App) ב-Google Apps Script לפי המדריך שב-README, והדביקו את כתובת ה-`/exec` בהגדרות התוסף.
             </div>
-          files: ${{ steps.version_logic.outputs.ZIP_NAME }}
+          files: |
+            ${{ steps.version_logic.outputs.ZIP_NAME }}
+            PackBox-GoogleScript.txt
           draft: false
           prerelease: false
           make_latest: true
