@@ -1,13 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "PackBox Data Tracker",
+  "name": "PackBox",
   "version": "1.0",
   "description": "מעקב חכם אחר נתוני הגלישה מהסטיק ומ-019 מובייל",
+  "icons": {
+    "16": "icon/icon16.png",
+    "48": "icon/icon48.png",
+    "128": "icon/icon128.png"
+  },
   "action": {
-    "default_popup": "index.html"
+    "default_popup": "index.html",
+    "default_icon": {
+      "16": "icon/icon16.png",
+      "48": "icon/icon48.png",
+      "128": "icon/icon128.png"
+    }
   },
   "side_panel": {
-    "default_path": "sidepanel.html"
+    "default_path": "index.html"
   },
   "background": {
     "service_worker": "background.js"
@@ -16,7 +26,9 @@
   "permissions": [
     "storage",
     "alarms",
-    "sidePanel"
+    "sidePanel",
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
     "http://*/*",
