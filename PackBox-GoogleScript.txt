@@ -1,0 +1,402 @@
+// PackBox Google Apps Script v2 - תומך במצב א' (משופר) ובמצב ב' היברידי
+var USER_EMAIL = "USER_EMAIL";
+
+function doGet(e) {
+  var params = (e && e.parameter) ? e.parameter : {};
+
+  // שמירה על זרימת החשמל (IEC OTP) אם פעילה על אותו סקריפט
+  if (params.action === "getIecOtp" && typeof handleIecOtpRequest === "function") {
+    return handleIecOtpRequest(e);
+  }
+
+  var mode = params.mode ? String(params.mode).trim().toLowerCase() : "full";
+  var effectiveEmail = (params.email && String(params.email).trim())
+    ? String(params.email).trim()
+    : (Session.getEffectiveUser().getEmail() || USER_EMAIL);
+
+  try {
+    var result;
+    if (mode === "ping") {
+      result = { ok: true, version: 2, email: effectiveEmail };
+    } else if (mode === "prep_otp") {
+      result = prepare019OtpCheck_v2(effectiveEmail);
+    } else if (mode === "get_otp") {
+      var sinceMs = Number(params.since || 0);
+      result = waitFor019OtpInGmail_v2(sinceMs);
+    } else {
+      result = execute019FullAutoCheck_v2(effectiveEmail);
+    }
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      error: err && err.message ? err.message : String(err),
+      version: 2
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function clearOld019UnreadMails_v2() {
+  var oldMails = GmailApp.search("from:no-reply@019mobile.co.il is:unread");
+  for (var i = 0; i < oldMails.length; i++) {
+    oldMails[i].markRead();
+  }
+}
+
+function extract019OtpFromBody_v2(body) {
+  if (!body) return "";
+  var m6 = body.match(/\b(\d{6})\b/);
+  if (m6) return m6[1];
+  var mAny = body.match(/\b(\d{5,8})\b/);
+  return mAny ? mAny[1] : "";
+}
+
+function prepare019OtpCheck_v2(userEmail) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    throw new Error("בדיקה אחרת רצה כרגע, נסה שוב בעוד מספר שניות.");
+  }
+  try {
+    clearOld019UnreadMails_v2();
+    return {
+      ok: true,
+      version: 2,
+      email: userEmail,
+      since: new Date().getTime()
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function waitFor019OtpInGmail_v2(sinceMs) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) {
+    throw new Error("בדיקה אחרת רצה כרגע, נסה שוב בעוד מספר שניות.");
+  }
+  try {
+    var cutoff = sinceMs > 0 ? (sinceMs - 30000) : 0;
+    for (var attempt = 0; attempt < 15; attempt++) {
+      Utilities.sleep(attempt === 0 ? 2500 : 3500);
+      var threads = GmailApp.search("from:no-reply@019mobile.co.il newer_than:1d is:unread", 0, 3);
+      for (var t = 0; t < threads.length; t++) {
+        var msgs = threads[t].getMessages();
+        var lastMsg = msgs[msgs.length - 1];
+        if (cutoff > 0 && lastMsg.getDate().getTime() < cutoff) {
+          continue;
+        }
+        var code = extract019OtpFromBody_v2(lastMsg.getPlainBody());
+        if (code) {
+          threads[t].markRead();
+          threads[t].moveToTrash();
+          return { ok: true, version: 2, otp: code };
+        }
+      }
+    }
+    throw new Error("קוד האימות מ-019 לא הגיע למייל בזמן.");
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function execute019FullAutoCheck_v2(targetEmail) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) {
+    throw new Error("בדיקה אחרת רצה כרגע, נסה שוב בעוד מספר שניות.");
+  }
+
+  try {
+    var email = targetEmail || USER_EMAIL;
+    var baseUrl = "https://019mobile.co.il/userarea/";
+    var apiUrl = "https://019mobile.co.il/userarea/ajax/api/";
+    var cacheKey = "SESSION_019_" + String(email || "default").toLowerCase();
+    var props = PropertiesService.getScriptProperties();
+    var cookieStore = {};
+
+    function updateCookies(res) {
+      if (!res) return;
+      var headers = res.getAllHeaders();
+      for (var h in headers) {
+        if (h.toLowerCase() === "set-cookie") {
+          var raw = headers[h];
+          var list = Array.isArray(raw) ? raw : [raw];
+          list.forEach(function(cookieStr) {
+            if (!cookieStr || typeof cookieStr !== "string") return;
+            var individualCookies = cookieStr.split(/,(?=\s*[a-zA-Z0-9_\-\.]+=)/);
+            individualCookies.forEach(function(item) {
+              var parts = item.split(";");
+              var pair = parts[0].trim();
+              var eqIdx = pair.indexOf("=");
+              if (eqIdx > 0) {
+                var key = pair.substring(0, eqIdx).trim();
+                var val = pair.substring(eqIdx + 1).trim();
+                var lowerKey = key.toLowerCase();
+                if (["path", "domain", "expires", "samesite", "secure", "httponly", "max-age"].indexOf(lowerKey) === -1) {
+                  if (val === "deleted" || val === "") {
+                    delete cookieStore[key];
+                  } else {
+                    cookieStore[key] = val;
+                  }
+                }
+              }
+            });
+          });
+        }
+      }
+    }
+
+    function getCookieHeader() {
+      var arr = [];
+      for (var k in cookieStore) {
+        arr.push(k + "=" + cookieStore[k]);
+      }
+      return arr.join("; ");
+    }
+
+    function isIncapsulaBlocked(html) {
+      if (!html || typeof html !== "string") return false;
+      if (html.indexOf("Incapsula incident ID") > -1) return true;
+      if (html.indexOf("_Incapsula_Resource") > -1 &&
+          html.indexOf("boxi_") === -1 &&
+          html.indexOf("firstLogin") === -1 &&
+          html.length < 5000) {
+        return true;
+      }
+      return false;
+    }
+
+    function fetchUrl(url, method, payload, isAjax) {
+      var currentUrl = url;
+      var maxRedirects = 5;
+      var res = null;
+      for (var i = 0; i < maxRedirects; i++) {
+        var headers = {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Cookie": getCookieHeader(),
+          "Accept": isAjax ? "application/json, text/javascript, */*; q=0.01" : "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+          "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+          "Referer": baseUrl
+        };
+        if (isAjax || method === "post") {
+          headers["X-Requested-With"] = "XMLHttpRequest";
+          headers["Origin"] = "https://019mobile.co.il";
+        }
+
+        var opt = {
+          method: method,
+          headers: headers,
+          muteHttpExceptions: true,
+          followRedirects: false
+        };
+        if (payload && method === "post") {
+          opt.payload = payload;
+          opt.contentType = "application/x-www-form-urlencoded; charset=UTF-8";
+        }
+
+        res = UrlFetchApp.fetch(currentUrl, opt);
+        updateCookies(res);
+
+        var code = res.getResponseCode();
+        var allHeaders = res.getAllHeaders();
+        var loc = null;
+        for (var h in allHeaders) {
+          if (h.toLowerCase() === "location") loc = allHeaders[h];
+        }
+
+        if (code >= 300 && code < 400 && loc) {
+          var nextUrl = loc.indexOf("http") === 0 ? loc : (loc.indexOf("/") === 0 ? "https://019mobile.co.il" + loc : baseUrl + loc);
+          if (currentUrl !== nextUrl) {
+            currentUrl = nextUrl;
+            method = "get";
+            payload = null;
+            isAjax = false;
+            continue;
+          }
+        }
+
+        var body = res.getContentText();
+        if (!isAjax && body.length > 0 && body.length < 1500 && !isIncapsulaBlocked(body)) {
+          var jsMatch = body.match(/(?:window\.location(?:\.href)?|location\.replace|location\.href)\s*=\s*['"]([^'"]+)['"]/i) ||
+                        body.match(/<meta[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"']+)["']/i);
+          if (jsMatch && jsMatch[1]) {
+            var target = jsMatch[1].trim();
+            var nextUrlJs = target.indexOf("http") === 0 ? target : (target.indexOf("/") === 0 ? "https://019mobile.co.il" + target : baseUrl + target);
+            if (currentUrl !== nextUrlJs) {
+              currentUrl = nextUrlJs;
+              method = "get";
+              payload = null;
+              isAjax = false;
+              continue;
+            }
+          }
+        }
+        break;
+      }
+      return res;
+    }
+
+    function tryExtractSurfUsage() {
+      var targetPages = [
+        baseUrl + "cellular/home/",
+        baseUrl + "cellular/0",
+        baseUrl + "cellular/"
+      ];
+      var sawIncapsula = false;
+      for (var p = 0; p < targetPages.length; p++) {
+        var text = fetchUrl(targetPages[p], "get", null, false).getContentText();
+        if (isIncapsulaBlocked(text)) {
+          sawIncapsula = true;
+          Utilities.sleep(2500);
+          text = fetchUrl(targetPages[p], "get", null, false).getContentText();
+          if (isIncapsulaBlocked(text)) continue;
+        }
+        var surfIdx = text.indexOf("boxi_takingsurf");
+        if (surfIdx > -1) {
+          var chunk = text.substring(surfIdx, surfIdx + 1200);
+          var spMatch = chunk.match(/data-startpoint=["']([\d\.,]+)["']/i);
+          var epMatch = chunk.match(/data-endpoint=["']([\d\.,]+)["']/i);
+          if (spMatch && epMatch) {
+            var used = parseFloat(spMatch[1].replace(",", "."));
+            var total = parseFloat(epMatch[1].replace(",", "."));
+            if (!isNaN(used) && !isNaN(total) && total > 0) {
+              return {
+                ok: true,
+                used: used,
+                total: total,
+                remaining: parseFloat((total - used).toFixed(2))
+              };
+            }
+          }
+        }
+        if (text.indexOf("firstLogin") > -1 || text.indexOf("data_arr[contact]") > -1) {
+          return { needLogin: true };
+        }
+      }
+      return { needLogin: true, sawIncapsula: sawIncapsula };
+    }
+
+    try {
+      var savedRaw = props.getProperty(cacheKey);
+      if (savedRaw) {
+        var saved = JSON.parse(savedRaw);
+        if (saved && saved.cookies && saved.updatedAt && (new Date().getTime() - saved.updatedAt) < 35 * 60 * 1000) {
+          cookieStore = saved.cookies;
+          var cachedTry = tryExtractSurfUsage();
+          if (cachedTry && cachedTry.ok) {
+            props.setProperty(cacheKey, JSON.stringify({ cookies: cookieStore, updatedAt: new Date().getTime() }));
+            return {
+              used: cachedTry.used,
+              total: cachedTry.total,
+              remaining: cachedTry.remaining,
+              source: "gas_cached",
+              version: 2
+            };
+          }
+        }
+      }
+    } catch (cacheErr) {}
+
+    cookieStore = {};
+    props.deleteProperty(cacheKey);
+
+    var homeRes = fetchUrl(baseUrl, "get", null, false);
+    var homeText = homeRes.getContentText();
+    if (isIncapsulaBlocked(homeText)) {
+      Utilities.sleep(2000);
+      homeRes = fetchUrl(baseUrl, "get", null, false);
+      homeText = homeRes.getContentText();
+      if (isIncapsulaBlocked(homeText)) {
+        throw new Error("נחסם ע\"י חומת האש של 019 (Incapsula) בשרת גוגל. נסה שוב או עבור למצב היברידי בהגדרות.");
+      }
+    }
+
+    clearOld019UnreadMails_v2();
+    var sinceMs = new Date().getTime();
+
+    var res1 = fetchUrl(apiUrl, "post", {
+      "request": "login",
+      "action": "firstLogin",
+      "data_arr[action]": "1",
+      "data_arr[contact]": email
+    }, true);
+
+    var res1Text = res1.getContentText();
+    if (isIncapsulaBlocked(res1Text)) {
+      throw new Error("נחסם ע\"י Incapsula בשלב שליחת המייל. מומלץ לעבור למצב היברידי בהגדרות.");
+    }
+
+    var jsonRes1 = {};
+    try { jsonRes1 = JSON.parse(res1Text); } catch (e) {}
+    var token = jsonRes1.token || "";
+    if (!token || jsonRes1.success !== "y") {
+      throw new Error(jsonRes1.error || "לא התקבל Token משרת 019. נסה שוב.");
+    }
+
+    var otpCode = "";
+    var cutoff = sinceMs - 30000;
+    for (var attempt = 0; attempt < 14; attempt++) {
+      Utilities.sleep(attempt === 0 ? 3000 : 3500);
+      var threads = GmailApp.search("from:no-reply@019mobile.co.il newer_than:1d is:unread", 0, 3);
+      for (var t = 0; t < threads.length; t++) {
+        var msgs = threads[t].getMessages();
+        var lastMsg = msgs[msgs.length - 1];
+        if (lastMsg.getDate().getTime() < cutoff) continue;
+        var foundCode = extract019OtpFromBody_v2(lastMsg.getPlainBody());
+        if (foundCode) {
+          otpCode = foundCode;
+          threads[t].markRead();
+          threads[t].moveToTrash();
+          break;
+        }
+      }
+      if (otpCode) break;
+    }
+
+    if (!otpCode) {
+      throw new Error("קוד האימות מ-019 לא הגיע למייל בזמן.");
+    }
+
+    var res2 = fetchUrl(apiUrl, "post", {
+      "request": "login",
+      "action": "secend_login",
+      "data_arr[token]": token,
+      "data_arr[codeInsert]": otpCode
+    }, true);
+
+    var res2Text = res2.getContentText();
+    if (isIncapsulaBlocked(res2Text)) {
+      throw new Error("נחסם ע\"י Incapsula בשלב אימות הקוד.");
+    }
+
+    var jsonRes2 = {};
+    try { jsonRes2 = JSON.parse(res2Text); } catch (e) {}
+    if (jsonRes2.valid !== "y") {
+      throw new Error(jsonRes2.error || "אימות קוד ה-OTP נכשל מול שרת 019.");
+    }
+    if (jsonRes2.cust_pk_id) cookieStore["cust_pk_id"] = jsonRes2.cust_pk_id;
+    if (jsonRes2.id) cookieStore["id"] = jsonRes2.id;
+
+    Utilities.sleep(1500);
+    var freshResult = tryExtractSurfUsage();
+    if (freshResult && freshResult.ok) {
+      props.setProperty(cacheKey, JSON.stringify({
+        cookies: cookieStore,
+        updatedAt: new Date().getTime()
+      }));
+      return {
+        used: freshResult.used,
+        total: freshResult.total,
+        remaining: freshResult.remaining,
+        source: "gas_fresh",
+        version: 2
+      };
+    }
+
+    if (freshResult && freshResult.sawIncapsula) {
+      throw new Error("חומת האש של 019 (Incapsula) חסמה את הדף בשרת גוגל. מומלץ לעבור למצב היברידי בהגדרות.");
+    }
+    throw new Error("ההתחברות הצליחה אך לא נמצאו נתוני גלישה בדף 019.");
+  } finally {
+    lock.releaseLock();
+  }
+}
